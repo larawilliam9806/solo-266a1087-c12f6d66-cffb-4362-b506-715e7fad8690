@@ -167,3 +167,49 @@ async def test_waiters_after_completion_start_a_new_fetch(tmp_path):
             second = await client.get("/restore-points/rp/blocks/0")
         assert first.status_code == second.status_code == 200
         assert counting.counts["/restore-points/rp/blocks/0"] == 2
+
+
+@contextlib.asynccontextmanager
+async def bill_concurrency_stack(tmp_path):
+    """Same as concurrency_stack but with bill settlement enabled."""
+    sample = build_sample(
+        tmp_path / "data",
+        {"rp": {"blocks": 1, "size": 256 * 1024, "missing_local": {0}}},
+    )
+    inner = create_origin_app(
+        root=sample.origin_root, manifest=sample.manifest
+    )
+    origin = RunningServer(inner, free_port())
+    await origin.start()
+    api = make_api_server(
+        sample,
+        origin.base_url,
+        free_port(),
+        budget=4 * 1024 * 1024,
+        settlement_mode="bill",
+    )
+    await api.server.start()
+    try:
+        yield sample, api
+    finally:
+        await api.server.stop()
+        await origin.stop()
+
+
+async def test_bill_mode_concurrent_fetch_is_one_bill_and_one_account(tmp_path):
+    """Single-flight de-duplication also means one bill and one settlement."""
+    async with bill_concurrency_stack(tmp_path) as (sample, api):
+        async with api.client() as client:
+            responses = await asyncio.gather(
+                *[client.get("/restore-points/rp/blocks/0") for _ in range(6)]
+            )
+        assert [r.status_code for r in responses] == [200] * 6
+        bill_ids = {r.headers["x-origin-bill-id"] for r in responses}
+        account_ids = {r.headers["x-settlement-account-id"] for r in responses}
+        assert len(bill_ids) == 1
+        assert len(account_ids) == 1
+        accounts = api.registry.list_accounts()
+        assert len(accounts) == 1
+        assert accounts[0].status == "settled"
+        assert accounts[0].charged_bytes == 256 * 1024
+        assert api.ledger.snapshot().reserved_bytes == 0

@@ -66,3 +66,17 @@ class OriginLengthMismatch(RestoreError):
 class OriginChecksumMismatch(RestoreError):
     status_code = 502
     code = "origin_checksum_mismatch"
+
+
+class AccountNotFound(RestoreError):
+    """An operator referenced a settlement account that does not exist."""
+
+    status_code = 404
+    code = "settlement_account_not_found"
+
+
+class InvalidAccountFilter(RestoreError):
+    """The ``status`` query parameter for the account listing was unknown."""
+
+    status_code = 400
+    code = "invalid_account_status"

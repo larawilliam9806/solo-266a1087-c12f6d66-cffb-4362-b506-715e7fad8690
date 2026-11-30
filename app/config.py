@@ -16,6 +16,8 @@ DEFAULT_NEAR_ROOT = "/data/local"
 DEFAULT_ORIGIN_URL = "http://127.0.0.1:9000"
 DEFAULT_BUDGET_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_SETTLEMENT_MODE = "direct"
+SETTLEMENT_MODES = ("direct", "bill")
 
 
 class ConfigError(ValueError):
@@ -67,9 +69,18 @@ class Settings:
     origin_base_url: str = DEFAULT_ORIGIN_URL
     origin_budget_bytes: int = DEFAULT_BUDGET_BYTES
     origin_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    origin_settlement_mode: str = DEFAULT_SETTLEMENT_MODE
 
     @classmethod
     def from_env(cls) -> "Settings":
+        settlement_mode = _env(
+            "GSB_ORIGIN_SETTLEMENT_MODE", DEFAULT_SETTLEMENT_MODE
+        ).strip().lower()
+        if settlement_mode not in SETTLEMENT_MODES:
+            raise ConfigError(
+                "GSB_ORIGIN_SETTLEMENT_MODE must be one of "
+                f"{', '.join(SETTLEMENT_MODES)}, got {settlement_mode!r}"
+            )
         return cls(
             manifest_path=Path(_env("GSB_MANIFEST_PATH", DEFAULT_MANIFEST)),
             near_root=Path(_env("GSB_NEAR_ROOT", DEFAULT_NEAR_ROOT)),
@@ -82,4 +93,5 @@ class Settings:
             origin_timeout_seconds=_env_float(
                 "GSB_ORIGIN_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS, minimum=0.1
             ),
+            origin_settlement_mode=settlement_mode,
         )

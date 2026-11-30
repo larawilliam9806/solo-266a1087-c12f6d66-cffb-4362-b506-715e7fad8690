@@ -68,3 +68,38 @@ def test_remaining_never_negative():
     assert ticket is not None
     ledger.settle(ticket, 5, charged_bytes=5)
     assert ledger.remaining_bytes == 0
+
+
+def test_ticket_can_only_be_settled_once():
+    """The same transfer must never be billed twice."""
+    ledger = EgressLedger(100)
+    ticket = ledger.reserve(40)
+    assert ticket is not None
+    assert ledger.is_open(ticket)
+    ledger.settle(ticket, 40, charged_bytes=10)
+    assert not ledger.is_open(ticket)
+    with pytest.raises(RuntimeError):
+        ledger.settle(ticket, 40, charged_bytes=10)
+    # The rejected second settlement changed nothing.
+    snapshot = ledger.snapshot()
+    assert snapshot.used_bytes == 10
+    assert snapshot.reserved_bytes == 0
+    assert snapshot.remaining_bytes == 90
+
+
+def test_settle_validates_the_amount_held_by_the_ticket():
+    ledger = EgressLedger(100)
+    ticket = ledger.reserve(40)
+    with pytest.raises(RuntimeError):
+        ledger.settle(ticket, 30, charged_bytes=10)
+    # Ticket stays open after the rejected call.
+    assert ledger.is_open(ticket)
+    ledger.refund(ticket, 40)
+    assert ledger.remaining_bytes == 100
+
+
+def test_unknown_ticket_is_not_open():
+    ledger = EgressLedger(100)
+    assert not ledger.is_open(999)
+    with pytest.raises(RuntimeError):
+        ledger.refund(999, 10)

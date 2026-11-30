@@ -26,6 +26,12 @@ def main() -> int:
     parser.add_argument(
         "--budget-bytes", type=int, default=4 * 1024 * 1024, help="shared egress quota"
     )
+    parser.add_argument(
+        "--settlement-mode",
+        choices=("direct", "bill"),
+        default=os.environ.get("GSB_ORIGIN_SETTLEMENT_MODE", "direct"),
+        help="direct: charge bytes read; bill: settle against origin usage bills",
+    )
     args = parser.parse_args()
 
     data_root = args.data_root.resolve()
@@ -49,6 +55,7 @@ def main() -> int:
         "GSB_NEAR_ROOT": str(data_root / "local"),
         "GSB_ORIGIN_BASE_URL": f"http://127.0.0.1:{args.origin_port}",
         "GSB_ORIGIN_BUDGET_BYTES": str(args.budget_bytes),
+        "GSB_ORIGIN_SETTLEMENT_MODE": args.settlement_mode,
     }
 
     commands = [

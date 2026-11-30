@@ -71,6 +71,59 @@ def build_service(tmp_path: Path, *, budget: int = 1_000_000, delay: float = 0.0
     return manifest, origin, service
 
 
+class FakeBillOrigin:
+    """Origin double that speaks the bill-mode callbacks and bill endpoint."""
+
+    def __init__(self, manifest, *, bill_available: bool = True, delay: float = 0.0) -> None:
+        self.manifest = manifest
+        self.bill_available = bill_available
+        self.delay = delay
+        self.calls: list[tuple[str, int]] = []
+        self.bill_calls: list[str] = []
+        self._next_bill = 1
+
+    async def fetch_block(self, restore_point, spec, *, on_bytes_read, on_bill_id=None, chunk_size=None):
+        self.calls.append((restore_point, spec.index))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        data = make_bytes(f"{restore_point}:{spec.index}", spec.length)
+        if on_bill_id is not None:
+            on_bill_id(f"bill-{self._next_bill:08d}")
+            self._next_bill += 1
+        on_bytes_read(len(data))
+        return data
+
+    async def fetch_bill(self, bill_id):
+        self.bill_calls.append(bill_id)
+        if not self.bill_available:
+            return None
+        from app.store import OriginBillView
+
+        return OriginBillView(
+            id=bill_id, bytes_to_http=4096, status="final", completed=True
+        )
+
+
+def build_bill_service(
+    tmp_path: Path,
+    *,
+    budget: int = 1_000_000,
+    bill_available: bool = True,
+    delay: float = 0.0,
+):
+    manifest = manifest_for()
+    origin = FakeBillOrigin(
+        manifest, bill_available=bill_available, delay=delay
+    )
+    service = RestoreService(
+        near_store=NearStore(tmp_path / "local"),
+        ledger=EgressLedger(budget),
+        origin=origin,  # type: ignore[arg-type]
+        settlement_mode="bill",
+    )
+    return manifest, origin, service
+
+
 async def test_cancelled_waiter_does_not_cancel_shared_fetch(tmp_path):
     manifest, origin, service = build_service(tmp_path, delay=0.2)
     spec = manifest.require_block("rp", 0)
@@ -186,4 +239,89 @@ async def test_single_flight_keyed_by_restore_point_and_index(tmp_path):
         service.get_block("rp", spec0),
     )
     assert sorted(origin.calls) == [("rp", 0), ("rp", 1)]
+    assert service.ledger.snapshot().used_bytes == BLOCK * 2
+
+
+async def test_bill_mode_success_settles_from_final_bill(tmp_path):
+    manifest, origin, service = build_bill_service(tmp_path)
+    spec = manifest.require_block("rp", 0)
+    payload = await service.get_block("rp", spec)
+    assert payload.source == "origin"
+    assert payload.origin_bill_id
+    assert payload.account_id is not None
+    account = service.registry.get(payload.account_id)
+    assert account.status == "settled"
+    assert account.charged_bytes == BLOCK
+    assert service.ledger.snapshot().reserved_bytes == 0
+    assert service.ledger.snapshot().used_bytes == BLOCK
+
+
+async def test_bill_mode_without_bill_holds_full_reservation(tmp_path):
+    manifest, origin, service = build_bill_service(tmp_path, bill_available=False)
+    spec = manifest.require_block("rp", 0)
+    payload = await service.get_block("rp", spec)
+    # The verified block is still delivered while the reservation is parked.
+    assert payload.body == make_bytes("rp:0", BLOCK)
+    account = service.registry.get(payload.account_id)
+    assert account.status == "open"
+    assert service.ledger.snapshot().reserved_bytes == BLOCK
+    assert service.ledger.snapshot().used_bytes == 0
+
+    # Re-check while the bill endpoint is still down changes nothing.
+    result = await service.recheck_account(account.id)
+    assert result.settled_now is False
+    assert result.bill_available is False
+    assert service.ledger.snapshot().reserved_bytes == BLOCK
+
+    # Once the origin answers, the same account settles and frees the hold.
+    origin.bill_available = True
+    result = await service.recheck_account(account.id)
+    assert result.settled_now is True
+    assert result.final_bytes == BLOCK
+    assert service.ledger.snapshot().reserved_bytes == 0
+    assert service.ledger.snapshot().used_bytes == BLOCK
+
+
+async def test_bill_mode_cancelled_fetch_parks_instead_of_leaking(tmp_path):
+    """When the fetch task itself is cancelled, the reservation is parked.
+
+    A request-level cancel normally only abandons the shielded waiter while the
+    shared fetch keeps running, so this drives the internal fetch coroutine
+    directly to exercise its cancellation cleanup.
+    """
+    manifest, origin, service = build_bill_service(
+        tmp_path, budget=BLOCK * 2, delay=0.2
+    )
+    spec = manifest.require_block("rp", 0)
+    fetch = asyncio.create_task(service._origin_fetch("rp", spec))
+    await asyncio.sleep(0.05)
+    fetch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await fetch
+
+    open_accounts = service.registry.list_accounts("open")
+    assert len(open_accounts) == 1
+    assert open_accounts[0].reserved_bytes == BLOCK
+    assert "cancelled" in open_accounts[0].note
+    # The full reservation is still held: nothing leaked, nothing was charged.
+    assert service.ledger.snapshot().reserved_bytes == BLOCK
+    assert service.ledger.snapshot().used_bytes == 0
+
+    # The cancel landed before the origin handed over a bill id, so a recheck
+    # cannot settle it: the hold stays intact rather than being guessed away.
+    result = await service.recheck_account(open_accounts[0].id)
+    assert result.settled_now is False
+    assert result.bill_available is False
+    assert service.ledger.snapshot().reserved_bytes == BLOCK
+    assert service.registry.get(open_accounts[0].id).status == "open"
+
+
+async def test_bill_mode_refetch_is_a_separate_account_and_bill(tmp_path):
+    manifest, origin, service = build_bill_service(tmp_path, budget=BLOCK * 3)
+    spec = manifest.require_block("rp", 0)
+    first = await service.get_block("rp", spec)
+    second = await service.get_block("rp", spec)
+    assert first.origin_bill_id != second.origin_bill_id
+    assert first.account_id != second.account_id
+    assert len(service.registry.list_accounts()) == 2
     assert service.ledger.snapshot().used_bytes == BLOCK * 2

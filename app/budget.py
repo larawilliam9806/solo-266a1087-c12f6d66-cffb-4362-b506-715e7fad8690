@@ -49,6 +49,10 @@ class EgressLedger:
         self._used = 0
         self._reserved = 0
         self._next_ticket = 1
+        # Ticket id -> reserved bytes, only while the reservation is open.
+        # A ticket disappears from the map on settlement, so the same transfer
+        # can never be settled twice.
+        self._tickets: dict[int, int] = {}
 
     @property
     def limit_bytes(self) -> int:
@@ -81,16 +85,31 @@ class EgressLedger:
         self._reserved += amount
         ticket = self._next_ticket
         self._next_ticket += 1
+        self._tickets[ticket] = amount
         return ticket
 
+    def is_open(self, ticket: int) -> bool:
+        """Whether ``ticket`` still holds an unsettled reservation."""
+        return ticket in self._tickets
+
     def settle(self, ticket: int, amount: int, *, charged_bytes: int) -> None:
-        """Release a reservation, charging only ``charged_bytes`` to usage."""
+        """Release a reservation, charging only ``charged_bytes`` to usage.
+
+        Settling a ticket closes it: a second call for the same ticket raises,
+        so one transfer can only be billed once.
+        """
         if amount < 0:
             raise ValueError("amount must be >= 0")
         if charged_bytes < 0 or charged_bytes > amount:
             raise ValueError("charged_bytes must be within [0, amount]")
-        if amount > self._reserved:
-            raise RuntimeError("settling more bytes than are reserved")
+        reserved = self._tickets.get(ticket)
+        if reserved is None:
+            raise RuntimeError(f"ticket {ticket} is not open")
+        if reserved != amount:
+            raise RuntimeError(
+                f"ticket {ticket} reserved {reserved} bytes, cannot settle {amount}"
+            )
+        del self._tickets[ticket]
         self._reserved -= amount
         self._used += charged_bytes
 

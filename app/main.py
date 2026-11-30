@@ -22,9 +22,15 @@ from fastapi.responses import JSONResponse, Response
 
 from common.manifest import BackupManifest, BlockSpec, load_manifest
 
+from .accounts import SettlementRegistry
 from .budget import EgressLedger
 from .config import Settings
-from .errors import BlockNotFound, RestoreError, RestorePointNotFound
+from .errors import (
+    InvalidAccountFilter,
+    BlockNotFound,
+    RestoreError,
+    RestorePointNotFound,
+)
 from .store import NearStore, OriginClient, RestoreService
 
 logger = logging.getLogger(__name__)
@@ -35,6 +41,7 @@ class Runtime:
     settings: Settings
     manifest: BackupManifest
     ledger: EgressLedger
+    registry: SettlementRegistry
     service: RestoreService
 
 
@@ -59,6 +66,7 @@ def build_runtime(
     origin_transport: httpx.AsyncBaseTransport | None = None,
 ) -> Runtime:
     ledger = EgressLedger(settings.origin_budget_bytes)
+    registry = SettlementRegistry()
     service = RestoreService(
         near_store=NearStore(settings.near_root),
         ledger=ledger,
@@ -67,9 +75,15 @@ def build_runtime(
             timeout_seconds=settings.origin_timeout_seconds,
             transport=origin_transport,
         ),
+        settlement_mode=settings.origin_settlement_mode,
+        registry=registry,
     )
     return Runtime(
-        settings=settings, manifest=manifest, ledger=ledger, service=service
+        settings=settings,
+        manifest=manifest,
+        ledger=ledger,
+        registry=registry,
+        service=service,
     )
 
 
@@ -95,9 +109,10 @@ def create_app(
         application.state.runtime = runtime
         logger.info(
             "restore API ready: %d restore point(s), budget %d bytes, "
-            "near store %s, origin %s",
+            "settlement mode %s, near store %s, origin %s",
             len(loaded_manifest.restore_points),
             settings.origin_budget_bytes,
+            settings.origin_settlement_mode,
             settings.near_root,
             settings.origin_base_url,
         )
@@ -135,11 +150,58 @@ def create_app(
     @app.get("/healthz", tags=["ops"])
     async def healthz(request: Request) -> dict[str, str]:
         rt = runtime(request)
-        return {"status": "ok", "origin": rt.settings.origin_base_url}
+        return {
+            "status": "ok",
+            "origin": rt.settings.origin_base_url,
+            "settlement_mode": rt.settings.origin_settlement_mode,
+        }
 
     @app.get("/budget", tags=["ops"])
     async def budget(request: Request) -> dict[str, int]:
         return runtime(request).ledger.snapshot().to_dict()
+
+    @app.get("/accounts", tags=["settlement"])
+    async def list_accounts(
+        request: Request, status: str | None = None
+    ) -> dict[str, object]:
+        """List settlement accounts (this service run only, in-memory).
+
+        Pass ``?status=open`` for the pending accounts operators must re-check,
+        or ``?status=settled`` for the closed ones.
+        """
+        rt = runtime(request)
+        if status is not None and status not in {"open", "settled"}:
+            raise InvalidAccountFilter(
+                f"status must be 'open' or 'settled', got {status!r}"
+            )
+        accounts = rt.registry.list_accounts(status)  # type: ignore[arg-type]
+        return {
+            "settlement_mode": rt.settings.origin_settlement_mode,
+            "counts": rt.registry.counts(),
+            "budget": rt.ledger.snapshot().to_dict(),
+            "accounts": [account.to_dict() for account in accounts],
+        }
+
+    @app.post("/accounts/{account_id}/recheck", tags=["settlement"])
+    async def recheck_account(
+        account_id: int, request: Request
+    ) -> dict[str, object]:
+        """Re-query the offsite bill behind one settlement account.
+
+        Idempotent: an already settled account is returned untouched.  When the
+        final bill is found, its byte usage is charged against the held
+        reservation and the unused headroom is returned to the budget.
+        """
+        rt = runtime(request)
+        result = await rt.service.recheck_account(account_id)
+        return {
+            "settled_now": result.settled_now,
+            "bill_available": result.bill_available,
+            "final_bytes": result.final_bytes,
+            "note": result.note,
+            "account": result.account.to_dict(),
+            "budget": rt.ledger.snapshot().to_dict(),
+        }
 
     @app.get("/restore-points", tags=["restore"])
     async def list_restore_points(request: Request) -> dict[str, object]:
@@ -176,17 +238,22 @@ def create_app(
         spec = block_spec_or_404(rt.manifest, restore_point, block_index)
         payload = await rt.service.get_block(restore_point, spec)
         budget_remaining = str(rt.ledger.snapshot().remaining_bytes)
+        headers = {
+            "Content-Length": str(len(payload.body)),
+            "X-Restore-Point": restore_point,
+            "X-Block-Index": str(spec.index),
+            "X-Block-Source": payload.source,
+            "X-Block-Sha256": spec.sha256,
+            "X-Budget-Remaining-Bytes": budget_remaining,
+        }
+        if payload.origin_bill_id is not None:
+            headers["X-Origin-Bill-Id"] = payload.origin_bill_id
+        if payload.account_id is not None:
+            headers["X-Settlement-Account-Id"] = str(payload.account_id)
         return Response(
             content=payload.body,
             media_type="application/octet-stream",
-            headers={
-                "Content-Length": str(len(payload.body)),
-                "X-Restore-Point": restore_point,
-                "X-Block-Index": str(spec.index),
-                "X-Block-Source": payload.source,
-                "X-Block-Sha256": spec.sha256,
-                "X-Budget-Remaining-Bytes": budget_remaining,
-            },
+            headers=headers,
         )
 
     return app

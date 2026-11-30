@@ -40,6 +40,12 @@ services:
       # Shared egress quota for this restore run, in bytes.
       GSB_ORIGIN_BUDGET_BYTES: "1048576"
       GSB_ORIGIN_TIMEOUT_SECONDS: "30"
+      # Settlement mode for origin fetches:
+      #   direct - charge the bytes this service read, settle immediately
+      #   bill   - book each fetch against the origin's own usage bill; failed
+      #            or un-billable transfers keep their whole reservation held
+      #            as a pending account until an operator re-checks
+      GSB_ORIGIN_SETTLEMENT_MODE: "${GSB_ORIGIN_SETTLEMENT_MODE:-direct}"
     volumes:
       - ./data:/data:ro
     ports:

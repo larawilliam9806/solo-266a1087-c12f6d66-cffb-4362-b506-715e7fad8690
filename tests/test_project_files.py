@@ -21,6 +21,15 @@ def test_compose_file_parses_and_declares_services():
     assert "GSB_ORIGIN_ROOT" in origin
     assert "GSB_ORIGIN_BASE_URL" in api
     assert "GSB_ORIGIN_BUDGET_BYTES" in api
+    assert "GSB_ORIGIN_SETTLEMENT_MODE" in api
+
+
+def test_settlement_mode_is_configurable_and_defaults_to_direct():
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+    api = compose["services"]["restore-api"]["environment"]
+    # Operators flip modes via the host environment; the image default keeps
+    # the legacy immediate-settlement behaviour.
+    assert api["GSB_ORIGIN_SETTLEMENT_MODE"] == "${GSB_ORIGIN_SETTLEMENT_MODE:-direct}"
 
 
 def test_sample_manifest_is_valid_and_matches_files():

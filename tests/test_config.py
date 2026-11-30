@@ -19,11 +19,25 @@ def test_defaults(monkeypatch):
         "GSB_ORIGIN_BASE_URL",
         "GSB_ORIGIN_BUDGET_BYTES",
         "GSB_ORIGIN_TIMEOUT_SECONDS",
+        "GSB_ORIGIN_SETTLEMENT_MODE",
     ]:
         monkeypatch.delenv(name, raising=False)
     settings = Settings.from_env()
     assert settings.origin_budget_bytes == 4 * 1024 * 1024
     assert settings.origin_base_url == "http://127.0.0.1:9000"
+    assert settings.origin_settlement_mode == "direct"
+
+
+def test_settlement_mode_env_override(monkeypatch):
+    monkeypatch.setenv("GSB_ORIGIN_SETTLEMENT_MODE", "BILL")
+    settings = Settings.from_env()
+    assert settings.origin_settlement_mode == "bill"
+
+
+def test_invalid_settlement_mode_rejected(monkeypatch):
+    monkeypatch.setenv("GSB_ORIGIN_SETTLEMENT_MODE", "invoice")
+    with pytest.raises(ConfigError):
+        Settings.from_env()
 
 
 def test_env_overrides(monkeypatch):

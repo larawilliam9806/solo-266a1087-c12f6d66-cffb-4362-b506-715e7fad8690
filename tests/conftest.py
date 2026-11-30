@@ -160,6 +160,10 @@ class RunningServer:
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    @property
+    def app(self):
+        return self.server.config.app
+
 
 @pytest_asyncio.fixture
 async def origin_server(sample: SampleData):
@@ -197,12 +201,21 @@ class ApiHandle:
     def ledger(self):
         return self.runtime.ledger
 
+    @property
+    def registry(self):
+        return self.runtime.registry
+
     def client(self, **kwargs) -> httpx.AsyncClient:
         return httpx.AsyncClient(base_url=self.base_url, timeout=30.0, **kwargs)
 
 
 def make_api_server(
-    sample: SampleData, origin_url: str, port: int, *, budget: int = 64 * 1024
+    sample: SampleData,
+    origin_url: str,
+    port: int,
+    *,
+    budget: int = 64 * 1024,
+    settlement_mode: str = "direct",
 ) -> ApiHandle:
     settings = Settings(
         manifest_path=sample.manifest_path,
@@ -210,6 +223,7 @@ def make_api_server(
         origin_base_url=origin_url,
         origin_budget_bytes=budget,
         origin_timeout_seconds=10.0,
+        origin_settlement_mode=settlement_mode,
     )
     app = create_app(settings=settings, manifest=sample.manifest)
     return ApiHandle(
